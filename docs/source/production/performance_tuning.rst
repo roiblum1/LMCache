@@ -30,6 +30,11 @@ instead.
     tokens internally so that it does **not** re-store chunks that
     already exist in the cache.
 
+.. note::
+
+    In MP mode the same threshold is the connector option
+    ``lmcache.mp.min_retrieve_tokens``; see :doc:`/mp/configuration`.
+
 When to Use
 ~~~~~~~~~~~
 

@@ -222,6 +222,7 @@ def test_recurrent_lookup_reserves_final_prompt_token() -> None:
     connector.scheduler_adapter = scheduler_adapter
     connector._reserve_last_token_for_lookup = True
     connector._hit_alignment_tokens = 64
+    connector._min_retrieve_tokens = 0
     connector._connector_stats = MagicMock()
     connector.lazy_offload = False
 

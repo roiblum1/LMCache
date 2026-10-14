@@ -551,6 +551,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
       enters vLLM's waiting queue. Disabled by default.
+    - lmcache.mp.min_retrieve_tokens: skip a retrieve that would load fewer
+      tokens than this and let vLLM compute them. Defaults to 0 (always
+      retrieve).
     - lmcache.mp.save_decode_cache: also store chunks containing generated
       tokens. Defaults to False; only complete prompt chunks are stored.
     """
@@ -622,6 +625,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "lmcache.mp.eager_prefetch", False
             )
         )
+
+        min_retrieve_tokens = vllm_config.kv_transfer_config.get_from_extra_config(
+            "lmcache.mp.min_retrieve_tokens", 0
+        )
+        # bool is a subclass of int; a JSON true must not pass as 1.
+        if (
+            isinstance(min_retrieve_tokens, bool)
+            or not isinstance(min_retrieve_tokens, int)
+            or min_retrieve_tokens < 0
+        ):
+            raise ValueError(
+                "lmcache.mp.min_retrieve_tokens must be a non-negative integer"
+            )
+        self._min_retrieve_tokens: int = min_retrieve_tokens
 
         # Multi-server: prefer lmcache.mp.server_urls (list or comma-separated
         # string) over the single-server lmcache.mp.host / lmcache.mp.port.
@@ -1371,6 +1388,22 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # `assert num_new_tokens > 0` in the scheduler.
         if ret == len(request.all_token_ids):
             need_to_load = max(0, need_to_load - 1)
+
+        # A retrieve has a latency of its own, so loading a few tokens can
+        # take longer than computing them. Below the configured minimum,
+        # report no external tokens and let vLLM compute them. The hit stays
+        # recorded in the tracker, so the chunks are not stored again and
+        # update_state_after_alloc() frees every lookup lock, as it does when
+        # vLLM's own hit already covers the LMCache hit.
+        if 0 < need_to_load < self._min_retrieve_tokens:
+            logger.debug(
+                "LMCache hit tokens: %d, but need to load: %d < min_retrieve %d, "
+                "skip retrieve but record for save skip",
+                ret,
+                need_to_load,
+                self._min_retrieve_tokens,
+            )
+            need_to_load = 0
 
         logger.debug(
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load

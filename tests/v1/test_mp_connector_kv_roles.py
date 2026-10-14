@@ -451,6 +451,67 @@ def test_lookup_retrieve_and_cleanup(
     assert not receiving
 
 
+@pytest.mark.parametrize(
+    "min_retrieve_tokens, expected",
+    [(None, (4, True)), (4, (4, True)), (5, (0, False))],
+)
+def test_min_retrieve_tokens_skips_small_retrieve(
+    mock_io: SimpleNamespace,
+    min_retrieve_tokens: int | None,
+    expected: tuple[int, bool],
+) -> None:
+    """A retrieve below the configured minimum is left to vLLM to compute."""
+    options: dict[str, Any] = {}
+    if min_retrieve_tokens is not None:
+        options["lmcache.mp.min_retrieve_tokens"] = min_retrieve_tokens
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config=options,
+        )
+    )
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    connector.bind_gpu_block_pool(mock_io.pool)
+    request = _request()
+    # LMCache holds 8 tokens and vLLM's own prefix cache 4, so 4 are loadable.
+    mock_io.scheduler.check_lookup_result.return_value = 8
+    try:
+        assert connector.get_num_new_matched_tokens(request, 4) == expected
+        connector.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2],)), expected[0]
+        )
+        metadata = connector.build_connector_meta(_schedule())
+        if expected[1]:
+            assert [meta.direction for meta in metadata.requests] == ["RETRIEVE"]
+        else:
+            assert metadata.requests == []
+            # The lookup locked both chunks; none is retrieved, so all are freed.
+            mock_io.scheduler.free_lookup_locks.assert_called_once()
+            freed = mock_io.scheduler.free_lookup_locks.call_args.kwargs
+            assert (freed["start"], freed["end"]) == (0, 8)
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "8", True, None])
+def test_min_retrieve_tokens_rejects_invalid_values(
+    mock_io: SimpleNamespace, value: object
+) -> None:
+    """Only a non-negative integer is a token count."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.min_retrieve_tokens": value},
+        )
+    )
+    with pytest.raises(
+        ValueError, match="min_retrieve_tokens must be a non-negative integer"
+    ):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
 @pytest.mark.parametrize("num_groups,legacy_api", [(1, False), (2, False), (2, True)])
 @pytest.mark.parametrize("retrieve_success", [False, True])
 def test_receive_failure_reporting(
