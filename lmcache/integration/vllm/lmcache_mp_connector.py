@@ -1391,11 +1391,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         # A retrieve has a latency of its own, so loading a few tokens can
         # take longer than computing them. Below the configured minimum,
-        # report no external tokens and let vLLM compute them. The hit stays
-        # recorded in the tracker, so the chunks are not stored again and
+        # report no external tokens and let vLLM compute them.
+        # num_stored_tokens keeps the chunks from being stored again, and
         # update_state_after_alloc() frees every lookup lock, as it does when
         # vLLM's own hit already covers the LMCache hit.
-        if 0 < need_to_load < self._min_retrieve_tokens:
+        tracker.retrieve_skipped = 0 < need_to_load < self._min_retrieve_tokens
+        if tracker.retrieve_skipped:
             logger.debug(
                 "LMCache hit tokens: %d, but need to load: %d < min_retrieve %d, "
                 "skip retrieve but record for save skip",
@@ -1521,6 +1522,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                         0,
                         free_end,
                     )
+
+            if tracker.retrieve_skipped:
+                # vLLM computes the skipped tokens itself. Stores count the
+                # LMCache hit as KV already in place, so drop it now that its
+                # locks are freed, or a store would run ahead of the compute.
+                tracker.num_lmcache_hit_tokens = 0
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput

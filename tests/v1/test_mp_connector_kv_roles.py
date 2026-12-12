@@ -494,6 +494,43 @@ def test_min_retrieve_tokens_skips_small_retrieve(
         connector.shutdown()
 
 
+def test_min_retrieve_tokens_skip_stores_only_computed_chunks(
+    mock_io: SimpleNamespace,
+) -> None:
+    """vLLM computes a skipped span itself, so a store waits for its KV."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.min_retrieve_tokens": 5},
+        )
+    )
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    connector.bind_gpu_block_pool(mock_io.pool)
+    request = _request()
+    # LMCache holds 8 tokens and vLLM's own prefix cache 4. The 4-token
+    # retrieve is skipped, so vLLM computes tokens 4-11 itself.
+    mock_io.scheduler.check_lookup_result.return_value = 8
+    try:
+        assert connector.get_num_new_matched_tokens(request, 4) == (0, False)
+        connector.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2, 3],)), 0
+        )
+        # Chunked prefill: tokens 4-9, then 10-11.
+        first = connector.build_connector_meta(
+            _schedule(num_tokens=6, block_ids=([1, 2, 3],), new=True)
+        )
+        second = connector.build_connector_meta(
+            _schedule(num_tokens=2, block_ids=([],))
+        )
+        # Chunks [0, 8) are already in LMCache. Chunk [8, 12) is stored only
+        # once its last tokens are computed.
+        assert [(m.op.start, m.op.end) for m in first.requests] == []
+        assert [(m.op.start, m.op.end) for m in second.requests] == [(8, 12)]
+    finally:
+        connector.shutdown()
+
+
 @pytest.mark.parametrize("value", [-1, 1.5, "8", True, None])
 def test_min_retrieve_tokens_rejects_invalid_values(
     mock_io: SimpleNamespace, value: object
